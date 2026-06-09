@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import hashlib
 import base64
+import os
+import uuid
 import socket
 import getpass
 from typing import Any, Dict, Tuple
@@ -43,32 +45,65 @@ async def deepseek_encrypt_key_route(request):
 
 # ============================================================================
 # API Key 加密 / 解密工具
-# 与 AlekPet SecretKeyNode 使用相同的 Fernet + 机器绑定密钥方案
+# 硬件级密钥派生：MachineGuid + MAC + 用户名 → SHA256 → Fernet
+# 与 AlekPet SecretKeyNode 使用相同方案，向后兼容旧版 hostname+username 密钥
 # ============================================================================
 
-def _derive_key() -> bytes:
-    """基于本机 hostname + username 派生出唯一加密密钥。"""
+def _get_machine_guid() -> str:
+    """获取操作系统级别唯一机器标识符（Windows: MachineGuid, Linux: /etc/machine-id）。"""
+    try:
+        if os.name == 'nt':
+            import winreg
+            key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography")
+            guid, _ = winreg.QueryValueEx(key, "MachineGuid")
+            winreg.CloseKey(key)
+            return guid.strip()
+        else:
+            with open("/etc/machine-id", "r") as f:
+                return f.read().strip()
+    except Exception:
+        return ""
+
+
+def _derive_key_strong() -> bytes:
+    """硬件级密钥 (v2): MachineGuid + MAC + 用户名 → SHA256 → Fernet key。"""
+    machine_guid = _get_machine_guid()
+    mac = str(uuid.getnode())
+    user = getpass.getuser()
+    machine_id = f"{machine_guid}|{mac}|{user}"
+    key_bytes = hashlib.sha256(machine_id.encode()).digest()
+    return base64.urlsafe_b64encode(key_bytes)
+
+
+def _derive_key_old() -> bytes:
+    """旧版密钥 (v1): hostname + username，向后兼容旧工作流。"""
     machine_id = f"{socket.gethostname()}_{getpass.getuser()}"
     key_bytes = hashlib.sha256(machine_id.encode()).digest()
     return base64.urlsafe_b64encode(key_bytes)
 
 
 def _encrypt_api_key(plaintext: str) -> str:
-    """使用 Fernet 加密，返回 "ENC:" 前缀的密文。"""
+    """使用强密钥 (v2) 加密，返回 'ENC:' 前缀的 Fernet token。"""
     if not plaintext:
         return ""
-    f = Fernet(_derive_key())
+    f = Fernet(_derive_key_strong())
     token = f.encrypt(plaintext.encode()).decode()
     return f"ENC:{token}"
 
 
 def _decrypt_api_key(value: str) -> str:
-    """解密 "ENC:" 前缀的密文。非加密值原样返回。"""
+    """解密 'ENC:' token，先试强密钥(v2)，失败则回退旧密钥(v1)兼容旧工作流。"""
     if not value or not value.startswith("ENC:"):
         return value
+    token = value[4:]
     try:
-        f = Fernet(_derive_key())
-        return f.decrypt(value[4:].encode()).decode()
+        f = Fernet(_derive_key_strong())
+        return f.decrypt(token.encode()).decode()
+    except (InvalidToken, Exception):
+        pass
+    try:
+        f = Fernet(_derive_key_old())
+        return f.decrypt(token.encode()).decode()
     except (InvalidToken, Exception):
         return value
 
